@@ -49,6 +49,137 @@ public class RenderHarness
         if (failure is not null) throw new Xunit.Sdk.XunitException("Render harness failed: " + failure);
     }
 
+    /// Opt-in (BLUEAMP_LIVE_SMOKE=1, plus BLUEAMP_RENDER_DIR for screenshots): shows
+    /// the real popup next to the tray for about three seconds, pumps messages and
+    /// walks it through connecting → connected → error. Checks what DrawToBitmap
+    /// can't — the frame timer, the animated height staying anchored to the tray
+    /// corner, Toggle(), and that nothing keeps running once the popup is hidden.
+    [Fact]
+    public void Live_popup_stays_anchored_and_stops_animating_when_hidden()
+    {
+        if (Environment.GetEnvironmentVariable("BLUEAMP_LIVE_SMOKE") != "1") return;
+        var dir = Environment.GetEnvironmentVariable("BLUEAMP_RENDER_DIR");
+
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try { LiveSmoke(dir); }
+            catch (Exception ex) { failure = ex; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        if (failure is not null) throw new Xunit.Sdk.XunitException("Live smoke failed: " + failure);
+    }
+
+    private static void LiveSmoke(string? dir)
+    {
+        // Same DPI mode as the app (only takes effect if no window exists yet, i.e.
+        // when this test is run on its own with --filter).
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+
+        var diag = new DiagnosticService();
+        var bluetooth = new BluetoothService(diag);
+        for (int i = 0; i < 3; i++)
+            bluetooth.Devices.Add(new BluetoothDeviceInfo { Id = "dev-" + i, Name = DeviceNames[i] });
+        var vm = new TrayPopupViewModel(bluetooth, new AudioConnectionService(diag), new AudioMeterService());
+        using var form = new PopupForm(vm, diag);
+        var scene = new Scene(vm, bluetooth.Devices, form);
+
+        form.Toggle();
+        Pump(500);
+        Assert.True(form.Visible, "the popup closed itself — another window took the focus during the test; run it again");
+        var idle = form.Bounds;
+        Capture(form, dir, "live-1-available");
+
+        scene.Devices[0].State = DeviceConnectionState.Connecting;
+        Set(vm, nameof(TrayPopupViewModel.OverallState), DeviceConnectionState.Connecting);
+        Pump(500);
+        Capture(form, dir, "live-2-connecting");
+
+        Connect(scene);
+        scene.Devices[0].IsAudioActive = true;
+        var rng = new Random(3);
+        var heights = new List<int>();
+        for (int i = 0; i < 24; i++)
+        {
+            vm.PeakHistory.RemoveAt(0);
+            vm.PeakHistory.Add(0.15 + rng.NextDouble() * 0.7);
+            Pump(40);
+            heights.Add(form.Height);
+            // Whatever the height is mid-animation, the tray-side edge must not move.
+            Assert.True(form.Bottom == idle.Bottom || form.Top == idle.Top, $"popup drifted: {form.Bounds} vs {idle}");
+            Assert.Equal(idle.Right, form.Right);
+        }
+        Assert.True(form.Height > idle.Height, "connected popup should be taller than the idle one");
+        Assert.True(IsAnimating(form), "level bars should be animating while audio is flowing");
+        Capture(form, dir, "live-3-connected");
+        if (dir is not null) File.WriteAllText(Path.Combine(dir, "live-heights.txt"), string.Join(" ", heights));
+
+        scene.Devices[0].State = DeviceConnectionState.Available;
+        scene.Devices[1].State = DeviceConnectionState.Error;
+        Set(vm, nameof(TrayPopupViewModel.ConnectedDevice), null);
+        Set(vm, nameof(TrayPopupViewModel.ErrorMessage), "The phone refused the audio connection. (0x8007048F)");
+        Set(vm, nameof(TrayPopupViewModel.OverallState), DeviceConnectionState.Error);
+        Pump(500);
+        Assert.True(form.Bottom == idle.Bottom || form.Top == idle.Top, $"popup drifted: {form.Bounds} vs {idle}");
+        Capture(form, dir, "live-4-error");
+        Pump(300);
+        Assert.False(IsAnimating(form), "nothing is moving in the error state, so the frame timer must be off");
+
+        form.Toggle();
+        Pump(100);
+        Assert.False(form.Visible);
+        Assert.False(IsAnimating(form), "no timer may run while the popup is hidden");
+
+        form.Toggle();   // hidden on purpose, not by the tray click, so this reopens it
+        Pump(300);
+        Assert.True(form.Visible);
+        form.Toggle();
+        Pump(50);
+        Assert.False(form.Visible);
+
+        // The framed windows, for their dark title bars (nothing is saved or changed).
+        using (var settings = new SettingsForm(new SettingsViewModel(new SettingsService()), () => { }))
+        {
+            settings.Show();
+            Pump(400);
+            Capture(settings, dir, "live-5-settings");
+        }
+        var log = new DiagnosticService { VerboseEnabled = true };
+        FillLog(log);
+        using (var diagnostics = new DiagnosticsForm(new DiagnosticViewModel(log)))
+        {
+            diagnostics.Show();
+            diagnostics.SelectIndex(9);
+            Pump(400);
+            Capture(diagnostics, dir, "live-6-diagnostics");
+        }
+    }
+
+    private static bool IsAnimating(CanvasForm form) =>
+        (bool)typeof(CanvasForm).GetProperty("IsAnimating", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+
+    private static void Pump(int milliseconds)
+    {
+        var until = Environment.TickCount64 + milliseconds;
+        while (Environment.TickCount64 < until)
+        {
+            Application.DoEvents();
+            Thread.Sleep(4);
+        }
+    }
+
+    private static void Capture(Form form, string? dir, string name)
+    {
+        if (dir is null) return;
+        Directory.CreateDirectory(dir);
+        var area = Rectangle.Inflate(form.Bounds, 28, 28);
+        using var bitmap = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bitmap)) g.CopyFromScreen(area.Location, Point.Empty, area.Size);
+        bitmap.Save(Path.Combine(dir, name + ".png"), ImageFormat.Png);
+    }
+
     private static void RenderAll(string dir, float scale)
     {
         string suffix = Math.Abs(scale - 1f) < 0.001f ? "" : $"@{(int)MathF.Round(scale * 100)}";
