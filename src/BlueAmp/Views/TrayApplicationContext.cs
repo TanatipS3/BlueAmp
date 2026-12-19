@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
 using BlueAmp.Helpers;
@@ -12,6 +12,9 @@ namespace BlueAmp.Views;
 /// lazily-created popup/settings/diagnostics windows. Replaces the old WPF App.
 internal sealed class TrayApplicationContext : ApplicationContext
 {
+    private const int WakeSettleMs = 4000;
+    private const int BalloonMs = 4000;
+
     private readonly DiagnosticService _diag;
     private readonly SettingsService _settings;
     private readonly BluetoothService _bluetooth;
@@ -20,12 +23,21 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly TrayPopupViewModel _vm;
 
     private readonly NotifyIcon _tray;
+    private readonly ContextMenuStrip _menu;
     private readonly MessageWindow _msg;
-    private readonly System.Windows.Forms.Timer _resourceTimer;
+
+    // Loaded once at the tray's real icon size and reused for every state change.
+    private readonly Icon _iconIdle;
+    private readonly Icon _iconConnected;
+    private readonly Icon _iconError;
 
     private PopupForm? _popup;
     private SettingsForm? _settingsForm;
     private DiagnosticsForm? _diagForm;
+
+    private bool _wakeCheckPending;
+    private bool _restoringLastSession;
+    private bool _cleanedUp;
 
     public TrayApplicationContext()
     {
@@ -53,10 +65,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
             e.SetObserved();
         };
 
-        _settings = new SettingsService();
+        _settings = new SettingsService { Diagnostics = _diag };
         _settings.Load();
-        _settings.ApplyStartup();
         _diag.VerboseEnabled = _settings.Current.KeepLogHistory;
+        _settings.ApplyStartup();
 
         _bluetooth    = new BluetoothService(_diag);
         _audioConn    = new AudioConnectionService(_diag)
@@ -69,27 +81,31 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _vm.SettingsRequested    += ShowSettings;
         _vm.DiagnosticsRequested += ShowDiagnostics;
         _vm.TrayIconStateChanged += OnTrayIconStateChanged;
+        _audioConn.Notice        += OnConnectionNotice;
 
+        _iconIdle      = LoadIcon("tray-idle.ico");
+        _iconConnected = LoadIcon("tray-connected.ico");
+        _iconError     = LoadIcon("tray-error.ico");
+
+        _menu = BuildMenu();
         _tray = new NotifyIcon
         {
             Visible          = true,
             Text             = "BlueAmp — No device connected",
-            Icon             = LoadIcon("tray-idle.ico"),
-            ContextMenuStrip = BuildMenu()
+            Icon             = _iconIdle,
+            ContextMenuStrip = _menu
         };
         _tray.MouseClick += OnTrayClick;
+        _tray.MouseClick += OnTrayMiddleClick;
 
         _bluetooth.EnumerationCompleted += OnEnumerationCompleted;
         _bluetooth.Start();
 
-        _msg.Resumed += OnSystemResumed;
-
-        _resourceTimer = new System.Windows.Forms.Timer
-        {
-            Interval = (int)TimeSpan.FromMinutes(5).TotalMilliseconds
-        };
-        _resourceTimer.Tick += (_, _) => CheckResources();
-        _resourceTimer.Start();
+        _msg.Suspending    += OnSystemSuspending;
+        _msg.Resumed       += OnSystemResumed;
+        _msg.HotkeyPressed += () => ToggleConnection("hotkey");
+        _msg.ShowRequested += OnShowRequested;
+        ApplyHotkey();
 
         _diag.Info($"BlueAmp started — {AppInfo.VersionLabel}", tags: ["System"]);
     }
@@ -104,14 +120,120 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _popup.ShowNearTray();
     }
 
+    private void OnTrayMiddleClick(object? sender, MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Middle) ToggleConnection("tray middle-click");
+    }
+
+    /// A second launch asked the running instance to show itself. Opens the popup
+    /// the way a left click on the tray icon does (but never closes an open one).
+    private void OnShowRequested()
+    {
+        _diag.Info("BlueAmp was launched again — showing the running instance", tags: ["System"]);
+        if (_popup is { Visible: true }) { _popup.Activate(); return; }
+        _popup ??= new PopupForm(_vm, _diag);
+        _popup.ShowNearTray();
+    }
+
+    /// Hotkey and middle-click: connected → disconnect, otherwise connect to the
+    /// last device used.
+    private void ToggleConnection(string source)
+    {
+        var outcome = _vm.ToggleConnection(_settings.Current.LastDeviceId);
+        _diag.Info(outcome switch
+        {
+            TrayPopupViewModel.ToggleOutcome.Disconnected => $"Disconnected by {source}",
+            TrayPopupViewModel.ToggleOutcome.Cancelled    => $"Connect cancelled by {source}",
+            TrayPopupViewModel.ToggleOutcome.Connecting   => $"Connecting to the last device by {source}",
+            _ => _settings.Current.LastDeviceId is null
+                ? $"Nothing to connect to by {source} — no device has been connected yet"
+                : $"Nothing to connect to by {source} — the last device isn't in the device list"
+        }, tags: ["System"]);
+    }
+
+    /// Registers or releases Ctrl+Alt+B to match the setting.
+    private void ApplyHotkey()
+    {
+        if (!_settings.Current.HotkeyEnabled)
+        {
+            _msg.UnregisterToggleHotkey();
+            return;
+        }
+        if (!_msg.RegisterToggleHotkey())
+            _diag.Warn($"Couldn't register the {SettingsViewModel.HotkeyText} hotkey — another program is probably using it",
+                       tags: ["System"]);
+    }
+
+    // ── Tray menu ─────────────────────────────────────────────────────────────
+
     private ContextMenuStrip BuildMenu()
     {
-        var menu = new ContextMenuStrip { ShowImageMargin = false };
+        var menu = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
         menu.Items.Add("Settings",    null, (_, _) => ShowSettings());
         menu.Items.Add("Diagnostics", null, (_, _) => ShowDiagnostics());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit",        null, (_, _) => ExitApp());
+
+        // The device list is built when the menu opens, so it costs nothing while closed.
+        menu.Opening += (_, _) => RebuildDeviceItems();
         return menu;
+    }
+
+    private static readonly object DeviceItemTag = new();
+
+    private void RebuildDeviceItems()
+    {
+        for (int i = _menu.Items.Count - 1; i >= 0; i--)
+        {
+            if (!ReferenceEquals(_menu.Items[i].Tag, DeviceItemTag)) continue;
+            var old = _menu.Items[i];
+            _menu.Items.RemoveAt(i);
+            old.Dispose();
+        }
+
+        int at = 0;
+        foreach (var device in _bluetooth.Devices)
+        {
+            var target = device;
+            bool connected  = device == _vm.ConnectedDevice && device.State == DeviceConnectionState.Connected;
+            bool connecting = device.State == DeviceConnectionState.Connecting;
+
+            var item = new ToolStripMenuItem(connecting ? $"{device.Name} (connecting…)" : device.Name)
+            {
+                Checked = connected,
+                Tag     = DeviceItemTag
+            };
+            item.Click += (_, _) =>
+            {
+                // Clicking the connected device disconnects it; one that is still
+                // connecting gets cancelled; anything else connects.
+                if (target == _vm.ConnectedDevice && target.State == DeviceConnectionState.Connected)
+                    _vm.DisconnectCommand.Execute(null);
+                else if (target.State == DeviceConnectionState.Connecting)
+                    _vm.CancelCommand.Execute(null);
+                else
+                    _vm.ConnectCommand.Execute(target);
+            };
+            _menu.Items.Insert(at++, item);
+        }
+
+        if (at == 0)
+            _menu.Items.Insert(at++, new ToolStripMenuItem("No paired devices") { Enabled = false, Tag = DeviceItemTag });
+        _menu.Items.Insert(at, new ToolStripSeparator { Tag = DeviceItemTag });
+    }
+
+    // ── Notifications ─────────────────────────────────────────────────────────
+
+    private void OnConnectionNotice(ConnectionNotice notice, BluetoothDeviceInfo? device, string? reason)
+    {
+        if (!NotificationText.ShouldShow(_settings.Current.ShowNotifications, _popup is { Visible: true })) return;
+
+        // Restoring the last session at startup is the app's idea, not the user's:
+        // a phone that isn't around must not greet every login with a failure balloon.
+        if (_restoringLastSession && notice == ConnectionNotice.ConnectFailed) return;
+
+        var (title, text, isProblem) = NotificationText.For(notice, device?.Name, reason);
+        _tray.ShowBalloonTip(BalloonMs, title, text, isProblem ? ToolTipIcon.Warning : ToolTipIcon.Info);
     }
 
     // ── Auto-connect / last device / sleep-wake (ported from WPF App) ──────────
@@ -125,14 +247,22 @@ internal sealed class TrayApplicationContext : ApplicationContext
         if (device is null) return;
 
         _diag.Info($"Restoring last session — connecting to {device.Name}", tags: ["System"]);
-        Ui.Post(() => _ = _vm.ConnectCommand.ExecuteAsync(device));
+        Ui.Post(() => _ = RestoreLastSessionAsync(device));
+    }
+
+    private async Task RestoreLastSessionAsync(BluetoothDeviceInfo device)
+    {
+        _restoringLastSession = true;
+        try { await _vm.ConnectCommand.ExecuteAsync(device); }
+        finally { _restoringLastSession = false; }
     }
 
     private void OnTrayIconStateChanged(DeviceConnectionState state)
     {
         if (state == DeviceConnectionState.Connected
             && _settings.Current.RememberLastDevice == true
-            && _vm.ConnectedDevice is { } dev)
+            && _vm.ConnectedDevice is { } dev
+            && _settings.Current.LastDeviceId != dev.Id)
         {
             _settings.Current.LastDeviceId = dev.Id;
             _settings.Save();
@@ -141,46 +271,45 @@ internal sealed class TrayApplicationContext : ApplicationContext
         UpdateTrayIcon(state);
     }
 
+    private void OnSystemSuspending()
+    {
+        _diag.Info("System is going to sleep", tags: ["System"]);
+        _audioConn.OnSuspending();
+    }
+
     private void OnSystemResumed()
     {
         _diag.Info("System resumed from sleep", tags: ["System"]);
+        _audioConn.OnResumed();
 
-        if (_settings.Current.RememberLastDevice != true) return;
-        if (_settings.Current.LastDeviceId is null) return;
-        if (_vm.OverallState == DeviceConnectionState.Connecting) return;
+        // Windows sends two resume messages for one wake-up; one check is enough.
+        if (_wakeCheckPending) return;
+        _wakeCheckPending = true;
 
         // Give Windows a moment to notice the old connection died during sleep; if it
         // does, the dropped-connection handler is already reconnecting on its own.
-        Task.Delay(4000).ContinueWith(_ => Ui.Post(() =>
+        Task.Delay(WakeSettleMs).ContinueWith(_ => Ui.Post(() =>
         {
-            if (_vm.OverallState is DeviceConnectionState.Connected or DeviceConnectionState.Connecting) return;
-            if (_audioConn.IsReconnecting) return;
-            var device = _bluetooth.Devices.FirstOrDefault(d => d.Id == _settings.Current.LastDeviceId);
+            _wakeCheckPending = false;
+            if (_cleanedUp) return;
+
+            // Null unless a device was connected (or reconnecting) when the system
+            // went to sleep and isn't any more — and never after the user disconnected.
+            var device = _audioConn.TakeWakeReconnectTarget();
             if (device is null) return;
+            if (!_settings.Current.AutoReconnect && !_settings.Current.RememberLastDevice) return;
+            if (!_bluetooth.Devices.Contains(device)) return;
+
             _diag.Info($"Reconnecting after wake — {device.Name}", tags: ["System"]);
             // Retries on a schedule: the Bluetooth stack is often not ready yet.
             _ = _audioConn.ReconnectAsync(device);
         }));
     }
 
-    private void CheckResources()
-    {
-        using var self = Process.GetCurrentProcess();
-        long memMb = self.WorkingSet64 / (1024 * 1024);
-        if (memMb > 120)
-            _diag.Warn($"Memory usage high: {memMb} MB", tags: ["System"]);
-    }
-
     // ── Tray icon visuals ─────────────────────────────────────────────────────
 
     private void UpdateTrayIcon(DeviceConnectionState state)
     {
-        var iconName = state switch
-        {
-            DeviceConnectionState.Connected => "tray-connected.ico",
-            DeviceConnectionState.Error     => "tray-error.ico",
-            _                               => "tray-idle.ico"
-        };
         var tooltip = state switch
         {
             DeviceConnectionState.Connected  => $"BlueAmp — {_vm.ConnectedDevice?.Name ?? "Connected"}",
@@ -189,18 +318,26 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _                                => "BlueAmp — No device connected"
         };
 
-        var old = _tray.Icon;
-        _tray.Icon = LoadIcon(iconName);
-        old?.Dispose();
+        _tray.Icon = state switch
+        {
+            DeviceConnectionState.Connected => _iconConnected,
+            DeviceConnectionState.Error     => _iconError,
+            _                               => _iconIdle
+        };
         _tray.Text = tooltip.Length > 63 ? tooltip[..63] : tooltip;
     }
 
-    private static System.Drawing.Icon LoadIcon(string fileName)
+    /// Loads an icon at the size the tray actually draws (16 px at 100%, larger on
+    /// high-DPI screens) so Windows doesn't have to scale it. Always returns an icon
+    /// this class owns and may dispose.
+    private static Icon LoadIcon(string fileName)
     {
         var path = Path.Combine(AppContext.BaseDirectory, "Assets", fileName);
-        try { if (File.Exists(path)) return new System.Drawing.Icon(path, 16, 16); }
-        catch { }
-        return System.Drawing.SystemIcons.Application;
+        try { if (File.Exists(path)) return new Icon(path, SystemInformation.SmallIconSize); }
+        catch { /* unreadable icon file — fall back below */ }
+        // A private copy: disposing the shared SystemIcons.Application would break
+        // it for everything else in the process.
+        return (Icon)SystemIcons.Application.Clone();
     }
 
     // ── Windows ───────────────────────────────────────────────────────────────
@@ -220,12 +357,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         _diag.VerboseEnabled     = _settings.Current.KeepLogHistory;
         _audioConn.AutoReconnect = _settings.Current.AutoReconnect;
+        ApplyHotkey();
     }
 
     private void ShowDiagnostics()
     {
         if (_diagForm is null || _diagForm.IsDisposed)
-            _diagForm = new DiagnosticsForm(new DiagnosticViewModel(_diag));
+            _diagForm = new DiagnosticsForm(new DiagnosticViewModel(_diag, _settings, _vm));
         _diagForm.Show();
         _diagForm.WindowState = FormWindowState.Normal;
         _diagForm.Activate();
@@ -239,19 +377,26 @@ internal sealed class TrayApplicationContext : ApplicationContext
         ExitThread();
     }
 
+    /// Safe to call more than once: Exit runs it, and so does Dispose afterwards.
     private void Cleanup()
     {
-        _resourceTimer.Stop();
-        _resourceTimer.Dispose();
+        if (_cleanedUp) return;
+        _cleanedUp = true;
+
+        _audioConn.Notice -= OnConnectionNotice;
         _bluetooth.Dispose();
         _audioConn.Dispose();
         _audioMeter.Dispose();
         _tray.Visible = false;
         _tray.Dispose();
+        _menu.Dispose();
         _popup?.Dispose();
         _settingsForm?.Dispose();
         _diagForm?.Dispose();
-        _msg.Dispose();
+        _msg.Dispose();   // also releases the hotkey
+        _iconIdle.Dispose();
+        _iconConnected.Dispose();
+        _iconError.Dispose();
     }
 
     protected override void Dispose(bool disposing)
