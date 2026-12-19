@@ -8,9 +8,14 @@ internal static class Program
     [STAThread]
     private static void Main()
     {
-        // Single-instance guard — extra launches exit immediately.
+        // Single-instance guard — an extra launch asks the running BlueAmp to open
+        // its popup (so "nothing happened" becomes "there it is"), then exits.
         using var mutex = new Mutex(true, "BlueAmp_SingleInstance", out bool createdNew);
-        if (!createdNew) return;
+        if (!createdNew)
+        {
+            MessageWindow.SignalRunningInstance();
+            return;
+        }
 
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();

@@ -16,8 +16,17 @@ public class BluetoothDeviceInfo : ObservableObject
     private bool _isAudioActive;
     private string? _errorMessage;
 
+    private string _name = "";
+
     public required string Id { get; init; }
-    public required string Name { get; init; }
+
+    /// Observable: Windows reports a rename (e.g. the phone's Bluetooth name was
+    /// changed) as an update to the same device.
+    public required string Name
+    {
+        get => _name;
+        set => SetProperty(ref _name, value);
+    }
 
     public DeviceConnectionState State
     {
