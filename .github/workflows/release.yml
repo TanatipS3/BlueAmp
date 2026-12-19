@@ -17,7 +17,15 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          # 8.0 is the runtime the app and tests target; the 9.0 SDK is needed to
+          # build the .slnx solution format.
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      # A tag must never ship a build whose tests fail.
+      - name: Test
+        run: dotnet test BlueAmp.slnx -c Release
 
       - name: Version from tag
         id: v
