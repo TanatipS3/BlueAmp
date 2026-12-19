@@ -11,12 +11,15 @@ Pair your phone with the PC once, click **Connect** in BlueAmp, and whatever pla
 ## Features
 
 - **Phone → PC audio over Bluetooth.** Uses the A2DP support built into Windows (`AudioPlaybackConnection`), so no drivers or phone app are needed.
-- **Lives in the tray.** Click the icon for a small popup with your paired phones and a Connect button.
-- **Shows what's really happening.** Sample rate, bit depth, channels and a live waveform, so you can see whether audio is actually flowing and not just "connected".
+- **Lives in the tray.** Click the icon for a small popup with your paired phones. Right-click for a quick-connect menu, or middle-click to connect or disconnect.
+- **Global shortcut.** `Ctrl+Alt+B` connects to your last phone, or disconnects, from anywhere.
+- **Shows what's really happening.** Sample rate, bit depth, channels, a live level display, and how long the phone has been connected and how often it had to reconnect.
 - **Real error messages.** When a connection fails you get a specific reason, or at least the Windows error code, instead of "unknown error".
-- **Auto-reconnect.** Reconnects after a dropout and after the PC wakes from sleep, and can reconnect to your last phone when Windows starts.
-- **Lightweight.** Uses little memory and does nothing in the background while idle.
-- **Diagnostics window.** An optional detailed activity log you can copy and share.
+- **Auto-reconnect.** Reconnects after a dropout and after the PC wakes from sleep, and can reconnect to your last phone when Windows starts. If you disconnect yourself, it stays disconnected.
+- **Notifications.** Tells you when the phone connects, drops or can't be reached while the popup is closed.
+- **Keyboard friendly.** Arrow keys, Enter and Esc work in the popup.
+- **Lightweight.** Uses little memory and does nothing in the background while idle: no timers, no polling.
+- **Diagnostics window.** An optional detailed activity log, with a one-click report you can save and share.
 
 ## Requirements
 
@@ -38,7 +41,7 @@ Pair your phone with the PC once, click **Connect** in BlueAmp, and whatever pla
 3. Click **Connect** next to your phone.
 4. Play something on the phone.
 
-Right-click the tray icon for **Settings**, **Diagnostics** and **Exit**.
+Right-click the tray icon for your phones, **Settings**, **Diagnostics** and **Exit**. Notifications and the global shortcut can be turned off in **Settings**.
 
 ## Troubleshooting
 
@@ -46,7 +49,7 @@ Right-click the tray icon for **Settings**, **Diagnostics** and **Exit**.
 |---|---|
 | Phone isn't in the list | Make sure it's paired in Windows Bluetooth settings, not just discovered. |
 | Connected but no sound | Start playback on the phone, and check its Bluetooth settings for this PC to make sure **Media audio** is on. |
-| Connection fails | Read the message in the popup. Turning the phone's Bluetooth off and on often helps. If it repeats, open **Diagnostics** and copy the log. |
+| Connection fails | Read the message in the popup. Turning the phone's Bluetooth off and on often helps. If it repeats, open **Diagnostics** and use **Save report…**. |
 | Audio stutters | Usually radio congestion, not distance. Avoid using Bluetooth headphones on the same PC at the same time. If you route audio through Voicemeeter or a similar mixer, try playing straight to your speakers. |
 | App crashed | Details are saved in `%APPDATA%\BlueAmp\crash.log`. |
 

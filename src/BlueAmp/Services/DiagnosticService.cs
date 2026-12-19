@@ -22,7 +22,7 @@ public class DiagnosticService
         if (!VerboseEnabled && level != DiagnosticLevel.Error) return;
 
         var entry = new DiagnosticEntry { Level = level, Message = message, Detail = detail, Tags = tags };
-        // InvokeAsync (non-blocking) so background threads — the BT watcher, audio
+        // Ui.Post (non-blocking) so background threads — the BT watcher, audio
         // callbacks — never stall waiting on the UI thread just to log.
         Ui.Post(() =>
         {
