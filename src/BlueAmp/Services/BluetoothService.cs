@@ -9,10 +9,16 @@ namespace BlueAmp.Services;
 public class BluetoothService : IDisposable
 {
     private const int RestartDelayMs = 3000;
+    private const string NameProperty = "System.ItemNameDisplay";
 
     private DeviceWatcher? _watcher;
     private readonly DiagnosticService _diag;
     private volatile bool _stopping;
+
+    // UI-thread state. While a restarted watcher is re-reporting devices, this
+    // collects the ids it mentions; anything left out has vanished meanwhile.
+    private HashSet<string>? _seenSinceRestart;
+    private bool _initialEnumerationDone;
 
     /// Only ever touched on the UI thread.
     public ObservableCollection<BluetoothDeviceInfo> Devices { get; } = [];
@@ -20,7 +26,8 @@ public class BluetoothService : IDisposable
     public event Action<BluetoothDeviceInfo>? DeviceAdded;
     public event Action<string>? DeviceRemoved;
 
-    /// Raised on the UI thread once the initial device list is complete.
+    /// Raised on the UI thread once the initial device list is complete. Raised
+    /// once: a watcher restart reconciles the list quietly instead.
     public event Action? EnumerationCompleted;
 
     public BluetoothService(DiagnosticService diag) => _diag = diag;
@@ -33,9 +40,9 @@ public class BluetoothService : IDisposable
         _watcher = DeviceInformation.CreateWatcher(selector);
         _watcher.Added   += OnDeviceAdded;
         _watcher.Removed += OnDeviceRemoved;
-        _watcher.Updated += (_, _) => { };   // must be subscribed for Removed to be delivered
+        _watcher.Updated += OnDeviceUpdated;   // must be subscribed for Removed to be delivered
         // Posted so it runs after the (also posted) device additions that preceded it.
-        _watcher.EnumerationCompleted += (_, _) => Ui.Post(() => EnumerationCompleted?.Invoke());
+        _watcher.EnumerationCompleted += (_, _) => Ui.Post(HandleEnumerationCompleted);
         _watcher.Stopped += OnWatcherStopped;
 
         _watcher.Start();
@@ -63,7 +70,11 @@ public class BluetoothService : IDisposable
             try
             {
                 if (sender.Status is DeviceWatcherStatus.Stopped or DeviceWatcherStatus.Aborted)
+                {
+                    // Posted before Start(), so it runs ahead of the re-reported devices.
+                    Ui.Post(HandleWatcherRestarting);
                     sender.Start();
+                }
             }
             catch (Exception ex)
             {
@@ -72,31 +83,89 @@ public class BluetoothService : IDisposable
         });
     }
 
+    // ── Watcher callbacks (Windows' threads) — post, never Send: the watcher's
+    //    thread must not wait on the UI thread. ─────────────────────────────────
+
     private void OnDeviceAdded(DeviceWatcher _, DeviceInformation info)
     {
-        var device = new BluetoothDeviceInfo { Id = info.Id, Name = info.Name };
-
-        // Post, never Send: the watcher's thread must not wait on the UI thread.
-        Ui.Post(() =>
-        {
-            // A restarted watcher re-reports every device; keep the existing entry
-            // (the view-model may be holding it as the connected device).
-            if (Devices.Any(d => d.Id == device.Id)) return;
-            Devices.Add(device);
-            DeviceAdded?.Invoke(device);
-        });
-        _diag.Info($"Found: {info.Name}", tags: ["System"]);
+        string id = info.Id, name = info.Name;
+        Ui.Post(() => HandleAdded(id, name));
     }
 
     private void OnDeviceRemoved(DeviceWatcher _, DeviceInformationUpdate update)
     {
-        Ui.Post(() =>
+        string id = update.Id;
+        Ui.Post(() => HandleRemoved(id));
+    }
+
+    private void OnDeviceUpdated(DeviceWatcher _, DeviceInformationUpdate update)
+    {
+        // Only a rename matters here; every other property change is ignored
+        // without bothering the UI thread.
+        if (!update.Properties.TryGetValue(NameProperty, out var value)) return;
+        if (value is not string name || name.Length == 0) return;
+
+        string id = update.Id;
+        Ui.Post(() => HandleRenamed(id, name));
+    }
+
+    // ── Device list changes (UI thread) ───────────────────────────────────────
+
+    internal void HandleAdded(string id, string name)
+    {
+        _seenSinceRestart?.Add(id);
+
+        // A restarted watcher re-reports every device; keep the existing entry
+        // (the view-model may be holding it as the connected device).
+        if (Devices.Any(d => d.Id == id))
         {
-            var existing = Devices.FirstOrDefault(d => d.Id == update.Id);
-            if (existing is not null) Devices.Remove(existing);
-            DeviceRemoved?.Invoke(update.Id);
-        });
-        _diag.Info("Device removed", update.Id, "System");
+            HandleRenamed(id, name);   // it may have been renamed while the watcher was down
+            return;
+        }
+
+        var device = new BluetoothDeviceInfo { Id = id, Name = name };
+        Devices.Add(device);
+        DeviceAdded?.Invoke(device);
+        _diag.Info($"Found: {name}", tags: ["System"]);
+    }
+
+    internal void HandleRemoved(string id)
+    {
+        var existing = Devices.FirstOrDefault(d => d.Id == id);
+        if (existing is null) return;
+
+        Devices.Remove(existing);
+        DeviceRemoved?.Invoke(id);
+        // The name only: a device id contains the phone's Bluetooth address.
+        _diag.Info($"Device removed: {existing.Name}", tags: ["System"]);
+    }
+
+    internal void HandleRenamed(string id, string name)
+    {
+        var existing = Devices.FirstOrDefault(d => d.Id == id);
+        if (existing is null || existing.Name == name || name.Length == 0) return;
+
+        _diag.Info($"Device renamed: {existing.Name} → {name}", tags: ["System"]);
+        existing.Name = name;
+    }
+
+    internal void HandleWatcherRestarting() => _seenSinceRestart = [];
+
+    internal void HandleEnumerationCompleted()
+    {
+        // After a restart: drop what the watcher did not report again. Devices that
+        // are still there keep their existing objects.
+        if (_seenSinceRestart is { } seen)
+        {
+            _seenSinceRestart = null;
+            foreach (var gone in Devices.Where(d => !seen.Contains(d.Id)).ToList())
+                HandleRemoved(gone.Id);
+            _diag.Info($"Bluetooth device watcher restarted — {Devices.Count} device(s) present", tags: ["System"]);
+        }
+
+        if (_initialEnumerationDone) return;
+        _initialEnumerationDone = true;
+        EnumerationCompleted?.Invoke();
     }
 
     public void Dispose() => Stop();
