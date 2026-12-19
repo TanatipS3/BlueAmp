@@ -38,6 +38,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private bool _wakeCheckPending;
     private bool _restoringLastSession;
     private bool _cleanedUp;
+    private bool _hotkeyActive;
 
     public TrayApplicationContext()
     {
@@ -115,10 +116,20 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void OnTrayClick(object? sender, MouseEventArgs e)
     {
         if (e.Button != MouseButtons.Left) return;
-        if (_popup is { Visible: true }) { _popup.Hide(); return; }
-        _popup ??= new PopupForm(_vm, _diag);
-        _popup.ShowNearTray();
+        // Toggle knows when this very click already closed the popup (the mouse-down
+        // on the tray deactivates it first), so the icon really does open and close it.
+        EnsurePopup().Toggle();
     }
+
+    private PopupForm EnsurePopup()
+    {
+        _popup ??= new PopupForm(_vm, _diag);
+        _popup.FooterHint = HotkeyHint();
+        return _popup;
+    }
+
+    /// Shown in the popup footer only while the shortcut is really registered.
+    private string? HotkeyHint() => _hotkeyActive ? SettingsViewModel.HotkeyText : null;
 
     private void OnTrayMiddleClick(object? sender, MouseEventArgs e)
     {
@@ -131,8 +142,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         _diag.Info("BlueAmp was launched again — showing the running instance", tags: ["System"]);
         if (_popup is { Visible: true }) { _popup.Activate(); return; }
-        _popup ??= new PopupForm(_vm, _diag);
-        _popup.ShowNearTray();
+        EnsurePopup().ShowNearTray();
     }
 
     /// Hotkey and middle-click: connected → disconnect, otherwise connect to the
@@ -157,11 +167,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
         if (!_settings.Current.HotkeyEnabled)
         {
             _msg.UnregisterToggleHotkey();
-            return;
+            _hotkeyActive = false;
         }
-        if (!_msg.RegisterToggleHotkey())
+        else if (!(_hotkeyActive = _msg.RegisterToggleHotkey()))
             _diag.Warn($"Couldn't register the {SettingsViewModel.HotkeyText} hotkey — another program is probably using it",
                        tags: ["System"]);
+
+        if (_popup is not null) _popup.FooterHint = HotkeyHint();
     }
 
     // ── Tray menu ─────────────────────────────────────────────────────────────
@@ -363,10 +375,28 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void ShowDiagnostics()
     {
         if (_diagForm is null || _diagForm.IsDisposed)
-            _diagForm = new DiagnosticsForm(new DiagnosticViewModel(_diag, _settings, _vm));
+        {
+            var vm = new DiagnosticViewModel(_diag, _settings, _vm);
+            _diagForm = new DiagnosticsForm(vm);
+            _diagForm.SaveReportRequested += () => SaveReport(vm);
+        }
         _diagForm.Show();
         _diagForm.WindowState = FormWindowState.Normal;
         _diagForm.Activate();
+    }
+
+    private void SaveReport(DiagnosticViewModel vm)
+    {
+        using var dialog = new SaveFileDialog
+        {
+            Title      = "Save BlueAmp diagnostics report",
+            Filter     = "Text file (*.txt)|*.txt",
+            FileName   = $"BlueAmp-report-{DateTime.Now:yyyyMMdd-HHmm}.txt",
+            DefaultExt = "txt"
+        };
+        if (dialog.ShowDialog(_diagForm) != DialogResult.OK) return;
+        if (vm.SaveReport(dialog.FileName))
+            _diag.Info("Diagnostics report saved", dialog.FileName, "System");
     }
 
     // ── Lifetime ──────────────────────────────────────────────────────────────

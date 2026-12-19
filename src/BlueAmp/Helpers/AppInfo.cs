@@ -23,7 +23,7 @@ internal static class AppInfo
         {
             var path = Environment.ProcessPath;
             if (!string.IsNullOrEmpty(path) && File.Exists(path))
-                return $"v{Version} · built {File.GetLastWriteTime(path):MMM d, HH:mm}";
+                return $"v{Version} · built {File.GetLastWriteTime(path).ToString("MMM d, HH:mm", System.Globalization.CultureInfo.InvariantCulture)}";
         }
         catch { /* fall through to the bare version */ }
         return $"v{Version}";

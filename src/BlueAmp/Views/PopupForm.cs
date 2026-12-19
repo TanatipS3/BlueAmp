@@ -124,6 +124,24 @@ internal sealed class PopupForm : CanvasForm
     }
     private string? _sessionSummary;
 
+    // The view-model builds its summary on every read; a repaint can happen 60 times
+    // a second and the text only changes by the minute, so read it once a second.
+    private string? _summaryCache;
+    private long _summaryReadAt;
+
+    private string SummaryLabel()
+    {
+        if (!string.IsNullOrWhiteSpace(_sessionSummary)) return _sessionSummary!;
+        if (_vm.ConnectedSince is null) return "Audio stream";
+        long now = Environment.TickCount64;
+        if (_summaryCache is null || now - _summaryReadAt >= 1000)
+        {
+            _summaryCache = _vm.SessionSummaryText;
+            _summaryReadAt = now;
+        }
+        return _summaryCache;
+    }
+
     /// Short hint on the right of the footer, e.g. "Ctrl+Alt+B". When set it takes
     /// the place of the build time (the version number stays).
     internal string? FooterHint
@@ -863,7 +881,7 @@ internal sealed class PopupForm : CanvasForm
             active ? Theme.Tint(Theme.Surface, Theme.Accent, 0.18f) : Theme.Surface3, UiScale);
 
         // The session summary takes the label's place when the app supplies one.
-        string label = string.IsNullOrWhiteSpace(_sessionSummary) ? "Audio stream" : _sessionSummary!;
+        string label = SummaryLabel();
         DrawLine(g, label, F(Theme.Small), new Rectangle(_rVis.X + S(14), chipY, chipX - S(10) - _rVis.X - S(14), chipH), Theme.TextMuted);
 
         DrawBars(g, active);
