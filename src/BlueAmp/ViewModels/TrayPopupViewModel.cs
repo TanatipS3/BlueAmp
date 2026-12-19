@@ -23,6 +23,62 @@ public sealed class TrayPopupViewModel : ObservableObject
 
     private const int WaveformSlots = 24;
 
+    // Session facts (this app run). Data only — no timer here; the popup repaints
+    // while it is visible and reads SessionSummaryText fresh each time.
+    private DateTime? _connectedSince;
+    private DateTime? _lastDropAt;
+    private int _reconnectCount;
+
+    /// Clock, replaceable in tests.
+    internal Func<DateTime> Now { get; set; } = () => DateTime.Now;
+
+    /// When the current connection was established (null while not connected).
+    public DateTime? ConnectedSince
+    {
+        get => _connectedSince;
+        private set { if (SetProperty(ref _connectedSince, value)) OnPropertyChanged(nameof(SessionSummaryText)); }
+    }
+
+    /// When the connection last dropped unexpectedly in this app run.
+    public DateTime? LastDropAt
+    {
+        get => _lastDropAt;
+        private set { if (SetProperty(ref _lastDropAt, value)) OnPropertyChanged(nameof(SessionSummaryText)); }
+    }
+
+    /// Successful automatic reconnects in this app run.
+    public int ReconnectCount
+    {
+        get => _reconnectCount;
+        private set { if (SetProperty(ref _reconnectCount, value)) OnPropertyChanged(nameof(SessionSummaryText)); }
+    }
+
+    /// One line about the session, e.g. "Connected for 1h 12m · 2 reconnects".
+    /// Computed when read, so it is always current.
+    public string SessionSummaryText
+    {
+        get
+        {
+            var parts = new List<string>(3)
+            {
+                ConnectedSince is { } since ? $"Connected for {FormatDuration(Now() - since)}" : "Not connected"
+            };
+            if (ReconnectCount > 0)
+                parts.Add(ReconnectCount == 1 ? "1 reconnect" : $"{ReconnectCount} reconnects");
+            if (ConnectedSince is null && LastDropAt is { } drop)
+                parts.Add($"last drop {drop:HH:mm}");
+            return string.Join(" · ", parts);
+        }
+    }
+
+    internal static string FormatDuration(TimeSpan span)
+    {
+        if (span < TimeSpan.FromMinutes(1)) return "less than a minute";
+        if (span < TimeSpan.FromHours(1))   return $"{span.Minutes}m";
+        if (span < TimeSpan.FromDays(1))    return $"{span.Hours}h {span.Minutes}m";
+        return $"{(int)span.TotalDays}d {span.Hours}h";
+    }
+
     public BluetoothDeviceInfo? ConnectedDevice
     {
         get => _connectedDevice;
@@ -102,6 +158,7 @@ public sealed class TrayPopupViewModel : ObservableObject
         OpenDiagnosticsCommand = new RelayCommand(() => DiagnosticsRequested?.Invoke());
 
         _audio.StateChanged += OnAudioStateChanged;
+        _audio.Notice       += OnAudioNotice;
         _meter.PeakChanged  += OnPeakChanged;
     }
 
@@ -146,11 +203,81 @@ public sealed class TrayPopupViewModel : ObservableObject
     private async Task ConnectAsync(BluetoothDeviceInfo? device)
     {
         if (device is null) return;
-        if (OverallState == DeviceConnectionState.Connecting) return;
+        // One manual connect at a time — but an automatic reconnect never blocks
+        // the user from picking a device; their choice replaces it.
+        if (OverallState == DeviceConnectionState.Connecting && !_audio.IsReconnecting) return;
         if (device == ConnectedDevice && OverallState == DeviceConnectionState.Connected) return;
 
-        _pendingDevice = device;
         await _audio.ConnectAsync(device);
+    }
+
+    /// What ToggleConnection did.
+    public enum ToggleOutcome { Disconnected, Cancelled, Connecting, NoDevice }
+
+    /// The global hotkey / tray middle-click action: connected → disconnect,
+    /// connecting → cancel, otherwise connect to the given device (the last one
+    /// used) if it is in the device list.
+    public ToggleOutcome ToggleConnection(string? lastDeviceId)
+    {
+        switch (OverallState)
+        {
+            case DeviceConnectionState.Connected:
+                Disconnect();
+                return ToggleOutcome.Disconnected;
+            case DeviceConnectionState.Connecting:
+                Cancel();
+                return ToggleOutcome.Cancelled;
+        }
+
+        var device = lastDeviceId is null ? null : Devices.FirstOrDefault(d => d.Id == lastDeviceId);
+        if (device is null) return ToggleOutcome.NoDevice;
+
+        _ = ConnectCommand.ExecuteAsync(device);
+        return ToggleOutcome.Connecting;
+    }
+
+    private void OnAudioNotice(ConnectionNotice notice, BluetoothDeviceInfo? device, string? reason)
+    {
+        Ui.Post(() =>
+        {
+            switch (notice)
+            {
+                case ConnectionNotice.Reconnected:
+                    ReconnectCount++;
+                    break;
+                case ConnectionNotice.Dropped:
+                case ConnectionNotice.DroppedReconnecting:
+                    LastDropAt = Now();
+                    break;
+            }
+        });
+    }
+
+    /// Marks the row of the device a connect is aiming at, and un-marks the row a
+    /// previous attempt was aiming at.
+    private void SetPending(BluetoothDeviceInfo? device)
+    {
+        if (_pendingDevice is not null && _pendingDevice != device
+            && _pendingDevice.State == DeviceConnectionState.Connecting)
+            _pendingDevice.State = DeviceConnectionState.Available;
+
+        _pendingDevice = device;
+        if (device is not null)
+        {
+            device.ErrorMessage = null;
+            device.State = DeviceConnectionState.Connecting;
+        }
+    }
+
+    /// The row that said "Connected" no longer is (dropped, or replaced).
+    private void ClearConnectedDevice()
+    {
+        if (ConnectedDevice is null) return;
+        if (ConnectedDevice.State == DeviceConnectionState.Connected)
+            ConnectedDevice.State = DeviceConnectionState.Available;
+        ConnectedDevice.IsAudioActive = false;
+        ConnectedDevice = null;
+        ConnectedSince = null;
     }
 
     private void Cancel() => _audio.Cancel();
@@ -167,9 +294,17 @@ public sealed class TrayPopupViewModel : ObservableObject
             switch (state)
             {
                 case DeviceConnectionState.Connecting:
-                    // Show the pending device as connecting; leave the current connected device untouched
-                    if (_pendingDevice is not null)
-                        _pendingDevice.State = DeviceConnectionState.Connecting;
+                    // The service says who the attempt — manual or an automatic
+                    // reconnect — is aiming at; that row shows the spinner and Cancel.
+                    // A connected device stays as it is while switching to another,
+                    // but not once its connection is gone (drop → reconnecting).
+                    if (ConnectedDevice is not null && _audio.ActiveDevice != ConnectedDevice)
+                    {
+                        ClearConnectedDevice();
+                        _meter.Stop();
+                        ResetWaveform();
+                    }
+                    SetPending(_audio.PendingDevice ?? _pendingDevice);
                     break;
 
                 case DeviceConnectionState.Connected:
@@ -188,14 +323,19 @@ public sealed class TrayPopupViewModel : ObservableObject
                     if (_pendingDevice is not null && _pendingDevice != newActive)
                         _pendingDevice.State = DeviceConnectionState.Available;
 
+                    bool sameSession = newActive is not null && newActive == ConnectedDevice && ConnectedSince is not null;
                     ConnectedDevice = newActive;
                     if (ConnectedDevice is not null)
                         ConnectedDevice.State = DeviceConnectionState.Connected;
                     _pendingDevice = null;
+                    if (!sameSession)
+                        ConnectedSince = newActive is null ? null : Now();
 
                     _meter.Start(ConnectedDevice?.Name);
                     UpdateMeterState();   // resumes only if the popup is currently open
-                    RefreshEndpointFormat();
+                    // Reading the format is Core Audio work nobody sees while the popup
+                    // is closed; SetPopupVisible reads it again when the popup opens.
+                    if (_popupVisible) RefreshEndpointFormat();
                     break;
 
                 case DeviceConnectionState.Error:
@@ -206,24 +346,15 @@ public sealed class TrayPopupViewModel : ObservableObject
                         _pendingDevice = null;
                     }
                     // If the active connection also died, clear it
-                    if (_audio.ActiveDevice is null && ConnectedDevice is not null)
-                    {
-                        ConnectedDevice.State = DeviceConnectionState.Available;
-                        ConnectedDevice.IsAudioActive = false;
-                        ConnectedDevice = null;
-                    }
+                    if (_audio.ActiveDevice is null)
+                        ClearConnectedDevice();
                     _meter.Stop();
                     ResetWaveform();
                     break;
 
                 case DeviceConnectionState.Available:
                     _meter.Stop();
-                    if (ConnectedDevice is not null)
-                    {
-                        ConnectedDevice.State = DeviceConnectionState.Available;
-                        ConnectedDevice.IsAudioActive = false;
-                        ConnectedDevice = null;
-                    }
+                    ClearConnectedDevice();
                     if (_pendingDevice is not null)
                     {
                         _pendingDevice.State = DeviceConnectionState.Available;
