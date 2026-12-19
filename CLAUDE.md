@@ -34,7 +34,8 @@ Program.cs
 └── TrayApplicationContext (Views/)   — app root, owns all services and windows
     ├── Services/
     │   ├── BluetoothService          — DeviceWatcher over AudioPlaybackConnection selector
-    │   ├── AudioConnectionService    — A2DP connect/disconnect, auto-reconnect
+    │   ├── AudioConnectionService    — A2DP connect/disconnect, auto-reconnect, wake logic, notices
+    │   ├── PlaybackConnection        — IPlaybackConnection seam over WinRT (faked in tests)
     │   ├── AudioMeterService         — 100 ms peak polling via Core Audio (UI thread only)
     │   ├── DiagnosticService         — in-memory log (500 entries, verbose opt-in)
     │   └── SettingsService           — JSON settings + startup registry entry
@@ -46,7 +47,7 @@ Program.cs
         ├── PopupForm                 — borderless GDI+ form, all layout/drawing is manual
         ├── SettingsForm
         ├── DiagnosticsForm
-        └── MessageWindow             — hidden HWND for WM_POWERBROADCAST (sleep/wake)
+        └── MessageWindow             — hidden HWND: sleep/wake, Ctrl+Alt+B hotkey, second-launch signal
 ```
 
 ### Key design decisions
@@ -61,9 +62,13 @@ Program.cs
 
 **Memory footprint** — workstation GC (non-concurrent, non-server) is set in the csproj. `MemoryHelper.TrimNow()` (called on popup close) trims the working set back to the OS.
 
+**Connection state machine** — `AudioConnectionService` is the only place that decides connect / retry / wake behaviour. Rules it enforces: a manual connect always wins over the automatic retry schedule; a user Disconnect (or cancelling a reconnect) blocks every automatic reconnect until the next successful connect; during the retry schedule the UI stays on Connecting and only the final failure is reported as Error. It talks to Windows through `IPlaybackConnectionFactory`, and its delays come from `ConnectionTimings`, so `tests/BlueAmp.Tests/AudioConnectionServiceTests.cs` drives it with fakes. Change behaviour there test-first.
+
+**No idle work** — nothing may run while the popup is hidden: no timers, no polling. Features hang off events (tray menu `Opening`, `WM_HOTKEY`, `WM_POWERBROADCAST`, connection `Notice`).
+
 ### Settings
 
-Stored in `%APPDATA%\BlueAmp\settings.json`. `AppSettings` fields: `LaunchAtStartup`, `RememberLastDevice`, `AutoReconnect`, `KeepLogHistory` (verbose logging), `LastDeviceId`. Writes go through a temp file + swap so a crash mid-save can't corrupt the file.
+Stored in `%APPDATA%\BlueAmp\settings.json`. `AppSettings` fields: `LaunchAtStartup`, `RememberLastDevice`, `AutoReconnect`, `KeepLogHistory` (verbose logging), `ShowNotifications`, `HotkeyEnabled`, `LastDeviceId`. `SettingsViewModel` edits a working copy that is applied only on Save. Debug builds never write the HKCU Run entry. Writes go through a temp file + swap so a crash mid-save can't corrupt the file.
 
 ### Diagnostics
 
