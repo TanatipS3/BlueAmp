@@ -23,11 +23,15 @@ internal sealed class MessageWindow : Form
     private const uint MOD_NOREPEAT = 0x4000;   // holding the keys down fires once
     private const uint VK_B         = 0x42;
 
-    private static readonly IntPtr HWND_BROADCAST = new(0xFFFF);
     private const int ASFW_ANY = -1;
 
-    /// System-wide message id shared by every BlueAmp process (0 if registration failed).
-    private static readonly uint ShowInstanceMessage = RegisterWindowMessage("BlueAmp.ShowRunningInstance");
+    // A named event a second launch sets to ask this instance to show itself. Not a
+    // broadcast window message: this window is owned (ShowInTaskbar = false), and
+    // Windows does not deliver HWND_BROADCAST posts to owned windows — found by
+    // actually launching the app twice.
+    private static readonly string ShowEventName = Program.InstanceName + "_Show";
+    private EventWaitHandle? _showEvent;
+    private RegisteredWaitHandle? _showWait;
 
     private bool _hotkeyRegistered;
 
@@ -47,6 +51,19 @@ internal sealed class MessageWindow : Form
         Location        = new Point(-32000, -32000);
         Size            = new Size(1, 1);
         _ = Handle; // force handle creation so it can marshal + receive broadcasts
+
+        // Waits on the thread pool's shared wait thread: no thread of our own, and
+        // nothing runs until a second launch sets the event.
+        try
+        {
+            _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+            _showWait = ThreadPool.RegisterWaitForSingleObject(_showEvent, (_, _) =>
+            {
+                try { if (IsHandleCreated && !IsDisposed) BeginInvoke(() => ShowRequested?.Invoke()); }
+                catch { /* window closing */ }
+            }, null, Timeout.Infinite, executeOnlyOnce: false);
+        }
+        catch { /* the name is taken by something else — second launches just exit */ }
     }
 
     /// Registers Ctrl+Alt+B. False when Windows refuses — usually because another
@@ -103,14 +120,18 @@ internal sealed class MessageWindow : Form
     }
 
     /// Called by a second launch: asks the BlueAmp that is already running to open
-    /// its popup. A broadcast, so no window handle needs to be shared or looked up.
+    /// its popup, by setting the named event the running instance waits on.
     public static void SignalRunningInstance()
     {
-        if (ShowInstanceMessage == 0) return;
         // This process was just started by the user, so it may hand the right to
         // take the foreground to the running instance.
         AllowSetForegroundWindow(ASFW_ANY);
-        PostMessage(HWND_BROADCAST, ShowInstanceMessage, IntPtr.Zero, IntPtr.Zero);
+        try
+        {
+            if (EventWaitHandle.TryOpenExisting(ShowEventName, out var running))
+                using (running) running.Set();
+        }
+        catch { /* nothing to signal */ }
     }
 
     // Never actually display this window.
@@ -131,16 +152,19 @@ internal sealed class MessageWindow : Form
             if (m.WParam.ToInt32() == ToggleHotkeyId)
                 HotkeyPressed?.Invoke();
         }
-        else if (ShowInstanceMessage != 0 && m.Msg == (int)ShowInstanceMessage)
-        {
-            ShowRequested?.Invoke();
-        }
         base.WndProc(ref m);
     }
 
     protected override void Dispose(bool disposing)
     {
         if (IsHandleCreated) UnregisterToggleHotkey();
+        if (disposing)
+        {
+            _showWait?.Unregister(null);
+            _showWait = null;
+            _showEvent?.Dispose();
+            _showEvent = null;
+        }
         base.Dispose(disposing);
     }
 
@@ -152,12 +176,6 @@ internal sealed class MessageWindow : Form
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint RegisterWindowMessage(string lpString);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

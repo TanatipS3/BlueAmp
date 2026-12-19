@@ -261,6 +261,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private void OnEnumerationCompleted()
     {
+        // For trying a build without it grabbing the phone (e.g. while another
+        // BlueAmp is playing): BLUEAMP_NO_AUTOCONNECT=1 skips the startup restore.
+        if (Environment.GetEnvironmentVariable("BLUEAMP_NO_AUTOCONNECT") == "1")
+        {
+            _diag.Info("Startup restore skipped (BLUEAMP_NO_AUTOCONNECT=1)", tags: ["System"]);
+            return;
+        }
         if (_settings.Current.RememberLastDevice != true) return;
         if (_settings.Current.LastDeviceId is null) return;
 

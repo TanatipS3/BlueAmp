@@ -21,6 +21,8 @@ dotnet publish src/BlueAmp/BlueAmp.csproj -c Release -r win-x64 --self-contained
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\BlueAmp.iss /DAppVersion=1.0.0 /DPublishDir=..\publish
 ```
 
+Debug builds use their own single-instance name, so `dotnet run` works while the installed BlueAmp is running. Set `BLUEAMP_NO_AUTOCONNECT=1` to stop a build from connecting to the last phone at startup (useful when another copy is playing).
+
 ## Release process
 
 Pushing a tag like `v1.0.0` triggers the GitHub Actions release pipeline (`.github/workflows/release.yml`), which publishes the app, builds the installer with Inno Setup, and attaches it to a GitHub Release.
