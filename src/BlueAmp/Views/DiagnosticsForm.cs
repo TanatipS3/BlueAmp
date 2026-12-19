@@ -375,8 +375,12 @@ internal sealed class DiagnosticsForm : CanvasForm
     {
         int row = RowAt(p);
         if (row == _hoverRow) return;
+        // Only the row the pointer left and the one it entered change.
+        var before = RowBounds(_hoverRow);
         _hoverRow = row;
-        Invalidate(_rList);
+        var after = RowBounds(row);
+        if (!before.IsEmpty) Invalidate(Rectangle.Intersect(before, _rList));
+        if (!after.IsEmpty) Invalidate(Rectangle.Intersect(after, _rList));
     }
 
     // ── Paint ─────────────────────────────────────────────────────────────────
@@ -445,6 +449,27 @@ internal sealed class DiagnosticsForm : CanvasForm
             Theme.TextMuted, TextFormatFlags.HorizontalCenter);
     }
 
+    // Strings a row draws on every paint, made once per entry. Weakly keyed, so they
+    // go when the log trims or clears the entry.
+    private sealed class RowText
+    {
+        public required string Time { get; init; }
+        public string? DetailLine { get; init; }
+    }
+
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<DiagnosticEntry, RowText> _rowText = new();
+
+    private static RowText MakeRowText(DiagnosticEntry e) => new()
+    {
+        Time = e.Timestamp.ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),
+        DetailLine = string.IsNullOrEmpty(e.Detail) ? null : FirstLine(e.Detail)
+    };
+
+    private Rectangle RowBounds(int row) =>
+        row < 0 || row + 1 >= _tops.Count
+            ? Rectangle.Empty
+            : new Rectangle(0, _rList.Y + _tops[row] - _scroll.Offset, ClientSize.Width, _tops[row + 1] - _tops[row]);
+
     private void DrawRows(Graphics g, Rectangle clip)
     {
         g.SetClip(_rList, CombineMode.Intersect);
@@ -461,6 +486,8 @@ internal sealed class DiagnosticsForm : CanvasForm
             int top = _rList.Y + _tops[i] - _scroll.Offset;
             if (top >= _rList.Bottom) break;
             int height = _tops[i + 1] - _tops[i];
+            // Rows outside the area being repainted (a hover change repaints two).
+            if (top + height <= clip.Top || top >= clip.Bottom) continue;
             var entry = _rows[i];
             bool selected = ReferenceEquals(entry, _selected);
 
@@ -480,7 +507,8 @@ internal sealed class DiagnosticsForm : CanvasForm
             };
 
             int y = top + S(8);
-            DrawLine(g, entry.Timestamp.ToString("HH:mm:ss"), timeFont, new Rectangle(S(20), y, S(60), S(18)), Theme.TextMuted);
+            var text = _rowText.GetValue(entry, MakeRowText);
+            DrawLine(g, text.Time, timeFont, new Rectangle(S(20), y, S(60), S(18)), Theme.TextMuted);
             g.FillEllipse(Theme.Fill(level), S(86), y + S(5), S(8), S(8));
 
             if (!selected)
@@ -490,7 +518,7 @@ internal sealed class DiagnosticsForm : CanvasForm
                 DrawLine(g, entry.Message, msgFont, new Rectangle(textX, y, textW - chipsW - (chipsW > 0 ? S(10) : 0), S(18)), Theme.TextPrimary);
                 if (chipsW > 0) DrawChips(g, entry, chipFont, textX + textW - chipsW, y, back);
                 if (!string.IsNullOrEmpty(entry.Detail))
-                    DrawLine(g, FirstLine(entry.Detail), detailFont, new Rectangle(textX, y + S(20), textW, S(16)), Theme.TextMuted);
+                    DrawLine(g, text.DetailLine!, detailFont, new Rectangle(textX, y + S(20), textW, S(16)), Theme.TextMuted);
                 continue;
             }
 

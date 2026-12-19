@@ -22,6 +22,7 @@ namespace BlueAmp.Tests.Rendering;
 /// title bars, and where the popup lands on screen — the forms are painted off-screen
 /// with DrawToBitmap. WinForms also never lets a window be taller than the desktop,
 /// so the tallest 200% renders are cut off at the bottom on a small display.
+[Collection("WinForms windows")]
 public class RenderHarness
 {
     [Fact]
