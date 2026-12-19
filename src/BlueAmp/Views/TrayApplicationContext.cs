@@ -159,6 +159,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 ? $"Nothing to connect to by {source} — no device has been connected yet"
                 : $"Nothing to connect to by {source} — the last device isn't in the device list"
         }, tags: ["System"]);
+
+        // Pressing a shortcut and seeing nothing happen looks broken — say why.
+        if (outcome == TrayPopupViewModel.ToggleOutcome.NoDevice
+            && NotificationText.ShouldShow(_settings.Current.ShowNotifications, _popup is { Visible: true }))
+            _tray.ShowBalloonTip(BalloonMs, "No phone to connect to",
+                _settings.Current.LastDeviceId is null
+                    ? "Connect a phone from the BlueAmp popup once; the shortcut will use it from then on."
+                    : "The last phone isn't in the paired device list. Open BlueAmp to pick one.",
+                ToolTipIcon.Info);
     }
 
     /// Registers or releases Ctrl+Alt+B to match the setting.
@@ -170,7 +179,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _hotkeyActive = false;
         }
         else if (!(_hotkeyActive = _msg.RegisterToggleHotkey()))
-            _diag.Warn($"Couldn't register the {SettingsViewModel.HotkeyText} hotkey — another program is probably using it",
+            _diag.Warn($"Couldn't register the {SettingsViewModel.HotkeyText} hotkey — another program is using it, or Ctrl+Alt+B types a character on this keyboard layout",
                        tags: ["System"]);
 
         if (_popup is not null) _popup.FooterHint = HotkeyHint();
@@ -271,8 +280,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private void OnTrayIconStateChanged(DeviceConnectionState state)
     {
+        // Always recorded: the shortcut and middle-click connect to "the last phone"
+        // even when reconnecting at startup (Remember last device) is turned off.
         if (state == DeviceConnectionState.Connected
-            && _settings.Current.RememberLastDevice == true
             && _vm.ConnectedDevice is { } dev
             && _settings.Current.LastDeviceId != dev.Id)
         {
@@ -310,7 +320,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var device = _audioConn.TakeWakeReconnectTarget();
             if (device is null) return;
             if (!_settings.Current.AutoReconnect && !_settings.Current.RememberLastDevice) return;
-            if (!_bluetooth.Devices.Contains(device)) return;
+            if (!_bluetooth.Devices.Contains(device))
+            {
+                _diag.Warn($"Not reconnecting after wake — {device.Name} is no longer in the paired device list",
+                           tags: ["System"]);
+                return;
+            }
 
             _diag.Info($"Reconnecting after wake — {device.Name}", tags: ["System"]);
             // Retries on a schedule: the Bluetooth stack is often not ready yet.

@@ -236,9 +236,11 @@ public class AudioConnectionService : IDisposable
         if (IsConnected)
         {
             PendingDevice = null;
-            _diag.Warn($"Failed to connect {device.Name} — previous connection still active",
-                       detail is null ? message : $"{message} · {detail}", "A2DP");
+            _diag.Error($"Couldn't switch to {device.Name} — {ActiveDevice?.Name ?? "the previous device"} is still connected. {message}",
+                        detail, "A2DP", "Error");
             Raise(DeviceConnectionState.Connected);
+            // After the state change, so listeners can mark the failed device.
+            if (!background) Notice?.Invoke(ConnectionNotice.ConnectFailed, device, message);
             return ConnectResult.Failed;
         }
 

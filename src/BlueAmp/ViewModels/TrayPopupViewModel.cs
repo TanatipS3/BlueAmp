@@ -158,6 +158,7 @@ public sealed class TrayPopupViewModel : ObservableObject
         OpenDiagnosticsCommand = new RelayCommand(() => DiagnosticsRequested?.Invoke());
 
         _audio.StateChanged += OnAudioStateChanged;
+        _audio.Notice       += OnConnectionNotice;
         _audio.Notice       += OnAudioNotice;
         _meter.PeakChanged  += OnPeakChanged;
     }
@@ -205,7 +206,8 @@ public sealed class TrayPopupViewModel : ObservableObject
         if (device is null) return;
         // One manual connect at a time — but an automatic reconnect never blocks
         // the user from picking a device; their choice replaces it.
-        if (OverallState == DeviceConnectionState.Connecting && !_audio.IsReconnecting) return;
+        // Picking another device while one is connecting replaces that attempt.
+        if (OverallState == DeviceConnectionState.Connecting && device == _pendingDevice) return;
         if (device == ConnectedDevice && OverallState == DeviceConnectionState.Connected) return;
 
         await _audio.ConnectAsync(device);
@@ -291,6 +293,10 @@ public sealed class TrayPopupViewModel : ObservableObject
             OverallState = state;
             ErrorMessage = error;
 
+            // A new attempt, a connection or a disconnect makes an older failure on
+            // another row stale; only a fresh Error keeps rows red.
+            if (state != DeviceConnectionState.Error) ClearStaleErrors();
+
             switch (state)
             {
                 case DeviceConnectionState.Connecting:
@@ -366,6 +372,27 @@ public sealed class TrayPopupViewModel : ObservableObject
 
             TrayIconStateChanged?.Invoke(state);
         });
+    }
+
+    private void ClearStaleErrors()
+    {
+        var devices = _bt.Devices;
+        for (int i = 0; i < devices.Count; i++)
+            if (devices[i].State == DeviceConnectionState.Error)
+            {
+                devices[i].State = DeviceConnectionState.Available;
+                devices[i].ErrorMessage = null;
+            }
+    }
+
+    /// A switch to another device failed while the current one kept playing: the
+    /// overall state stays Connected, so the failed row is the only place to say so.
+    private void OnConnectionNotice(ConnectionNotice notice, BluetoothDeviceInfo? device, string? reason)
+    {
+        if (notice != ConnectionNotice.ConnectFailed || device is null) return;
+        if (OverallState != DeviceConnectionState.Connected || device == ConnectedDevice) return;
+        device.ErrorMessage = reason;
+        device.State = DeviceConnectionState.Error;
     }
 
     private void ResetWaveform()

@@ -111,6 +111,10 @@ public class BluetoothService : IDisposable
 
     // ── Device list changes (UI thread) ───────────────────────────────────────
 
+    // Devices that were removed, kept so a returning phone gets its old object back.
+    // Bounded by how many phones are paired with this PC.
+    private readonly Dictionary<string, BluetoothDeviceInfo> _removed = new();
+
     internal void HandleAdded(string id, string name)
     {
         _seenSinceRestart?.Add(id);
@@ -123,7 +127,17 @@ public class BluetoothService : IDisposable
             return;
         }
 
-        var device = new BluetoothDeviceInfo { Id = id, Name = name };
+        // A phone that left and came back (the Bluetooth radio re-enumerates over
+        // sleep) must be the same object: the connection service and view-model may
+        // still hold it as the connected, pending or wake-reconnect device.
+        if (_removed.Remove(id, out var device))
+        {
+            if (name.Length > 0) device.Name = name;
+        }
+        else
+        {
+            device = new BluetoothDeviceInfo { Id = id, Name = name };
+        }
         Devices.Add(device);
         DeviceAdded?.Invoke(device);
         _diag.Info($"Found: {name}", tags: ["System"]);
@@ -135,6 +149,7 @@ public class BluetoothService : IDisposable
         if (existing is null) return;
 
         Devices.Remove(existing);
+        _removed[id] = existing;
         DeviceRemoved?.Invoke(id);
         // The name only: a device id contains the phone's Bluetooth address.
         _diag.Info($"Device removed: {existing.Name}", tags: ["System"]);

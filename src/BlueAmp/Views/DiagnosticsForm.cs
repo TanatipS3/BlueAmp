@@ -97,6 +97,7 @@ internal sealed class DiagnosticsForm : CanvasForm
     {
         if (IsDisposed) return;
         bool atEnd = _scroll.AtEnd;
+        int removedAbove = 0;
 
         switch (e.Action)
         {
@@ -108,7 +109,11 @@ internal sealed class DiagnosticsForm : CanvasForm
             case NotifyCollectionChangedAction.Remove when e.OldItems is not null:
                 foreach (DiagnosticEntry entry in e.OldItems)
                 {
-                    _rows.Remove(entry);
+                    int at = _rows.IndexOf(entry);
+                    if (at < 0) continue;
+                    if (at + 1 < _tops.Count) removedAbove += _tops[at + 1] - _tops[at];
+                    _rows.RemoveAt(at);
+                    _hoverRow = -1;
                     if (ReferenceEquals(entry, _selected)) _selected = null;
                 }
                 break;
@@ -117,7 +122,12 @@ internal sealed class DiagnosticsForm : CanvasForm
                 Reload();
                 return;
         }
-        Relayout(stickToEnd: atEnd);
+
+        // Only the rows changed: skip the toolbar layout and repaint below it.
+        LayoutRows(stickToEnd: atEnd);
+        // Rows trimmed from the front would otherwise slide the text being read.
+        if (!atEnd && removedAbove > 0) _scroll.ScrollBy(-removedAbove);
+        Invalidate(new Rectangle(0, _rList.Top, ClientSize.Width, ClientSize.Height - _rList.Top));
     }
 
     private void OnVmChanged(object? s, PropertyChangedEventArgs e)
@@ -153,6 +163,13 @@ internal sealed class DiagnosticsForm : CanvasForm
 
     private void Relayout(bool stickToEnd)
     {
+        LayoutRows(stickToEnd);
+        LayoutToolbar();
+        Invalidate();
+    }
+
+    private void LayoutRows(bool stickToEnd)
+    {
         int w = ClientSize.Width, h = ClientSize.Height;
         _rList = new Rectangle(0, S(ToolbarH), w, Math.Max(0, h - S(ToolbarH) - S(FooterH)));
 
@@ -167,6 +184,15 @@ internal sealed class DiagnosticsForm : CanvasForm
         _scroll.SetExtent(y + S(6), _rList.Height);
         if (stickToEnd) _scroll.ScrollTo(_scroll.Max);
 
+        int total = _vm.Entries.Count;
+        _countText = _rows.Count == total
+            ? (total == 1 ? "1 event" : $"{total} events")
+            : $"{_rows.Count} of {total} events";
+    }
+
+    private void LayoutToolbar()
+    {
+        int w = ClientSize.Width;
         // Toolbar: filter pills on the left, actions on the right.
         ClearHots();
         var pillFont = F(Theme.Small, Theme.Face.Semibold);
@@ -186,13 +212,6 @@ internal sealed class DiagnosticsForm : CanvasForm
         AddHot("copy", _rCopy, Copy);
         AddHot("clear", _rClear, () => { _status = ""; _vm.ClearCommand.Execute(null); });
         AddHot("save-report", _rSave, () => SaveReportRequested?.Invoke());
-
-        int total = _vm.Entries.Count;
-        _countText = _rows.Count == total
-            ? (total == 1 ? "1 event" : $"{total} events")
-            : $"{_rows.Count} of {total} events";
-
-        Invalidate();
     }
 
     private Rectangle RightButton(string text, Font font, ref int right, int y)

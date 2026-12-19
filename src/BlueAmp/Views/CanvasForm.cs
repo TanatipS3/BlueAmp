@@ -90,8 +90,9 @@ internal abstract class CanvasForm : Form
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
-        base.OnDpiChanged(e);
+        // Before base: that is where WinForms reads Cancel and applies the bounds.
         if (!AcceptSuggestedDpiBounds) e.Cancel = true;
+        base.OnDpiChanged(e);
         InDpiChange = true;
         try { RefreshScale(); }
         finally { InDpiChange = false; }

@@ -54,9 +54,46 @@ internal sealed class MessageWindow : Form
     public bool RegisterToggleHotkey()
     {
         if (_hotkeyRegistered) return true;
+        // Ctrl+Alt is the same chord as AltGr. On keyboard layouts where AltGr+B
+        // types a character, owning it would make that character untypeable.
+        if (AltGrTypesCharacter(VK_B)) return false;
         _hotkeyRegistered = RegisterHotKey(Handle, ToggleHotkeyId, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_B);
         return _hotkeyRegistered;
     }
+
+    private static bool AltGrTypesCharacter(uint vk)
+    {
+        try
+        {
+            int count = GetKeyboardLayoutList(0, null);
+            if (count <= 0) return false;
+            var layouts = new IntPtr[count];
+            count = GetKeyboardLayoutList(count, layouts);
+
+            var keys = new byte[256];
+            keys[0x11] = 0x80;   // VK_CONTROL
+            keys[0x12] = 0x80;   // VK_MENU
+            var buffer = new char[8];
+            for (int i = 0; i < count; i++)
+            {
+                uint scan = MapVirtualKeyEx(vk, 0, layouts[i]);
+                // Flag 4: don't disturb the keyboard's dead-key state.
+                if (ToUnicodeEx(vk, scan, keys, buffer, buffer.Length, 4, layouts[i]) > 0) return true;
+            }
+        }
+        catch { /* can't tell — register as usual */ }
+        return false;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern int GetKeyboardLayoutList(int nBuff, [Out] IntPtr[]? lpList);
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKeyEx(uint uCode, uint uMapType, IntPtr dwhkl);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int ToUnicodeEx(uint wVirtKey, uint wScanCode, byte[] lpKeyState,
+        [Out] char[] pwszBuff, int cchBuff, uint wFlags, IntPtr dwhkl);
 
     public void UnregisterToggleHotkey()
     {

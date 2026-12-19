@@ -73,7 +73,8 @@ public sealed class DiagnosticViewModel : ObservableObject
             return e.Detail is { Length: > 0 } d ? line + "\n           " + d : line;
         }).ToList();
         if (lines.Count == 0) return;   // Clipboard.SetText throws on an empty string
-        System.Windows.Forms.Clipboard.SetText(string.Join("\n", lines));
+        // Same rule as the saved report: Bluetooth addresses never leave the app.
+        System.Windows.Forms.Clipboard.SetText(DiagnosticReport.Redact(string.Join("\n", lines)));
     }
 
     /// Where crash.log lives — overridable so tests don't read the real %APPDATA%.

@@ -366,6 +366,9 @@ internal sealed class PopupForm : CanvasForm
     {
         if (e.Action == NotifyCollectionChangedAction.Add && _staleSlots > 0) _staleSlots--;
         if (!Visible) return;
+        // The meter shifts the history with a Remove then an Add; act on the Add
+        // (and on in-place resets) so each tick is handled once.
+        if (e.Action == NotifyCollectionChangedAction.Remove) return;
         SyncActiveChip();
         Animate();
     }
@@ -647,7 +650,13 @@ internal sealed class PopupForm : CanvasForm
         if (_scroll.Reveal(index * _rowH, (index + 1) * _rowH)) OnScrolled();
     }
 
-    protected override void OnHotActivated(string id) => _diag.Info($"Popup: activated '{id}'", tags: ["UI"]);
+    protected override void OnHotActivated(string id)
+    {
+        // Row ids carry the device id, which contains the phone's Bluetooth address.
+        int row = _rowIds.IndexOf(id);
+        string what = row >= 0 && row < _rows.Count ? $"device row '{_rows[row].Name}'" : $"'{id}'";
+        _diag.Info($"Popup: activated {what}", tags: ["UI"]);
+    }
 
     protected override void OnMouseWheel(MouseEventArgs e)
     {
@@ -683,6 +692,17 @@ internal sealed class PopupForm : CanvasForm
     protected override bool OnFrame(float dt)
     {
         bool more = false, moved = false;
+
+        // "Connected for 12m" moves on by itself; frames arrive with every meter
+        // tick while connected, so no timer is needed to keep it current.
+        if (_summaryCache is not null && _rVis.Width > 0
+            && Environment.TickCount64 - _summaryReadAt >= 15_000)
+        {
+            string before = _summaryCache;
+            _summaryCache = null;
+            if (SummaryLabel() != before)
+                Invalidate(new Rectangle(_rVis.X, _rVis.Y, _rVis.Width, _rBars.Y - _rVis.Y));
+        }
 
         // Fade + slide in.
         if (_openT < 1f)
